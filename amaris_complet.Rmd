@@ -40,7 +40,7 @@ stade_num <- as.numeric(factor(data_full$stade, levels = c("I", "II", "III", "IV
 # Temps de survie via Weibull
 linear_predictor <- 0.5 * stade_num + 0.1 * (data_full$age - 65)
 data_full$time_true <- rweibull(n_total, shape = 1.5,
-                                 scale = exp(-linear_predictor) * 100)
+                                 scale = exp(-linear_predictor) * 8)
 
 # Encodage des facteurs
 data_full$stade      <- factor(data_full$stade, levels = c("I","II","III","IV"), ordered = TRUE)
@@ -287,6 +287,60 @@ ggplot(bs_df, aes(x = Horizon, y = Brier_Score)) +
   theme_minimal(base_size = 13)
 ```
 
+```{r}
+# --- ÉTAPE 1 : Préparation du modèle de censure (sur le TRAIN) ---
+# Indispensable pour l'IPCW (Inverse Probability of Censoring Weighting)
+fit_cens_train <- survfit(Surv(time, 1 - event) ~ 1, data = data_train)
+
+# --- ÉTAPE 2 : Fonction Brier Score Robuste ---
+brier_at_t <- function(t, pred_obj, data_test_ref, fit_cens) {
+  # Trouver l'indice temporel le plus proche de l'horizon t
+  idx_t <- which.min(abs(pred_obj$time.interest - t))
+  
+  # Probabilité de survie prédite à l'horizon t
+  surv_pred_t <- pred_obj$survival[, idx_t]
+  
+  # G(t) : Probabilité d'être non-censuré à l'horizon t (via le Train)
+  G_t <- summary(fit_cens, times = t, extend = TRUE)$surv
+  if (length(G_t) == 0 || G_t == 0) G_t <- 1e-6
+  
+  # G(Ti) : Probabilité d'être non-censuré aux temps individuels (via le Train)
+  G_i <- sapply(data_test_ref$time, function(ti) {
+    g <- summary(fit_cens, times = min(ti, t), extend = TRUE)$surv
+    if (length(g) == 0 || g == 0) 1e-6 else g
+  })
+  
+  # Calcul des poids IPCW
+  # w1 : pour ceux qui ont eu l'événement avant t
+  w1 <- (data_test_ref$time <= t & data_test_ref$event == 1) / G_i
+  # w2 : pour ceux qui sont encore en vie (et non censurés) à t
+  w2 <- (data_test_ref$time > t) / G_t
+  
+  # Score de Brier : erreur quadratique pondérée
+  bs <- mean(w1 * (0 - surv_pred_t)^2 + w2 * (1 - surv_pred_t)^2)
+  return(bs)
+}
+
+# --- ÉTAPE 3 : Calcul et Affichage des Scores ---
+horizons <- c(1, 2, 2.5, 5, 10)
+
+bs_results <- sapply(horizons, function(t) {
+  tryCatch(brier_at_t(t, pred_test, data_test, fit_cens_train), 
+           error = function(e) NA)
+})
+
+# Création d'un beau tableau de résultats
+bs_df <- data.frame(
+  Horizon_Annees = horizons,
+  Brier_Score    = round(bs_results, 4)
+)
+
+# Affichage console
+cat("=== RÉSULTATS DU BRIER SCORE (TEST SET) ===\n")
+print(bs_df)
+cat("===========================================\n")
+```
+
 ### 9.3 Calibration : Survie observée vs prédite (par décile de risque)
 
 ```{r calibration}
@@ -360,6 +414,29 @@ ggplot(df_extrap, aes(x = temps, y = survie, color = groupe)) +
   theme(legend.position = "bottom")
 ```
 
+```{r}
+# 1. Modèle sans la variable 'is_trial' pour forcer l'apprentissage des covariables
+rf_extrap <- rfsrc(Surv(time, event) ~ age + stade + traitement + biomarqueur, 
+                   data = data_train, ntree = 500)
+
+# 2. Prédiction pour le groupe Trial du Test
+pred_trial_extrap <- predict(rf_extrap, newdata = data_test_trial)
+surv_extrap_med <- apply(pred_trial_extrap$survival, 2, median)
+
+# 3. Comparaison avec la VÉRITÉ TERRAIN (qu'on a car c'est une simulation)
+# On calcule la KM réelle du Trial sur le temps long (time_true)
+km_true_trial <- survfit(Surv(time_true) ~ 1, data = data_test_trial)
+
+# 4. Graphique de succès de l'extrapolation
+plot(km_true_trial, col = "black", lwd = 2, conf.int = FALSE,
+     main = "Validation de l'Extrapolation (Trial)",
+     xlab = "Années", ylab = "Survie")
+lines(pred_trial_extrap$time.interest, surv_extrap_med, col = "red", lwd = 2, lty = 2)
+abline(v = 2.5, col = "grey", lty = 3)
+legend("bottomleft", legend = c("Vérité (Suivi long)", "Prédit (via RWE)"), 
+       col = c("black", "red"), lty = c(1, 2))
+```
+
 ---
 
 ## 10. Récapitulatif des métriques
@@ -375,3 +452,217 @@ cat("Brier Score par horizon :\n")
 print(bs_df)
 cat("========================================\n")
 ```
+
+
+
+```{r}
+# 1. Calcul du Propensity Score (Modèle de sélection)
+ps_model <- glm(is_trial ~ age + stade + biomarqueur, 
+                data = data_train, 
+                family = binomial())
+
+data_train$ps <- predict(ps_model, type = "response")
+
+# 2. Calcul des poids (Stabilisés pour éviter les variances extrêmes)
+# On veut pondérer le Trial pour qu'il "ressemble" à la population globale ou RWE
+# Poids = 1/PS pour le Trial, 1/(1-PS) pour le RWE
+# Ici, on cherche souvent à transporter les résultats du Trial vers le RWE :
+data_train <- data_train %>%
+  mutate(weights = ifelse(is_trial == 1, 
+                          (1 / ps), 
+                          (1 / (1 - ps))))
+
+# 3. Vérification de la balance après pondération
+library(survey)
+design_weighted <- svydesign(ids = ~1, weights = ~weights, data = data_train)
+
+cat("=== Comparaison des moyennes (Avant vs Après Pondération) ===\n")
+# Age par exemple
+cat("\nAge moyen non-pondéré :\n")
+print(tapply(data_train$age, data_train$is_trial, mean))
+
+cat("\nAge moyen pondéré (Balance ajustée) :\n")
+print(svyby(~age, ~is_trial, design_weighted, svymean))
+
+# 4. Entraînement du RSF Pondéré
+# Le package randomForestSRC accepte un argument 'case.wt'
+rf_model_weighted <- rfsrc(Surv(time, event) ~ age + stade + traitement + biomarqueur + is_trial,
+                           data      = data_train,
+                           case.wt   = data_train$weights, # Utilisation des poids IPTW
+                           ntree     = 500,
+                           importance = TRUE,
+                           seed      = 2025)
+
+cat("\nModèle RSF pondéré entraîné avec succès.\n")
+```
+
+
+```{r}
+# --- 1. Prédiction sur le Test avec le modèle pondéré ---
+pred_test_w <- predict(rf_model_weighted, newdata = data_test)
+
+# --- 2. C-index de Harrell ---
+risk_score_w  <- rowMeans(pred_test_w$chf)
+cindex_test_w <- concordance.index(
+  x          = risk_score_w,
+  surv.time  = data_test$time,
+  surv.event = data_test$event,
+  method     = "noether"
+)
+
+# --- 3. Brier Scores aux mêmes horizons ---
+# Utilisation de la fonction brier_at_t définie précédemment
+bs_results_w <- sapply(horizons, function(t) {
+  tryCatch(brier_at_t(t, pred_test_w, data_test, fit_cens_train), 
+           error = function(e) NA)
+})
+
+bs_df_w <- data.frame(Horizon = horizons, Brier_Score_Weighted = round(bs_results_w, 4))
+
+# --- 4. Comparaison Directe des Modèles ---
+comparaison_metrics <- data.frame(
+  Metrique = c("C-index", "Brier (t=1)", "Brier (t=2.5)", "Brier (t=10)"),
+  Initial  = c(round(cindex_test$c.index, 3), 
+               bs_df$Brier_Score[1], bs_df$Brier_Score[3], bs_df$Brier_Score[5]),
+  Pondere  = c(round(cindex_test_w$c.index, 3), 
+               bs_df_w$Brier_Score_Weighted[1], bs_df_w$Brier_Score_Weighted[3], bs_df_w$Brier_Score_Weighted[5])
+)
+
+cat("=== COMPARAISON DES PERFORMANCES (INITIAL vs IPSW) ===\n")
+print(comparaison_metrics)
+```
+```{r}
+# --- 1. Préparation des données d'extrapolation ---
+# On se concentre uniquement sur le bras Trial du set de Test
+data_extrap_test <- data_test %>% filter(is_trial == 1)
+
+# On prédit la survie à un horizon lointain (ex: 5 ans), 
+# soit bien au-delà de la limite des 2.5 ans du Trial initial.
+t_extrap <- 5.0
+pred_extrap <- predict(rf_model_weighted, newdata = data_extrap_test)
+
+# Trouver l'indice temporel correspondant à t = 5 ans
+idx_5ans <- which.min(abs(pred_extrap$time.interest - t_extrap))
+surv_pred_5ans <- pred_extrap$survival[, idx_5ans]
+
+# --- 2. Calcul de la survie observée réelle (Vérité terrain) ---
+# Attention : on utilise 'time_true' car c'est notre référence "monde réel" cachée
+data_calib_extrap <- data_extrap_test %>%
+  mutate(
+    prob_pred = surv_pred_5ans,
+    decile    = ntile(prob_pred, 10)
+  )
+
+# Calcul KM par décile sur la vérité terrain
+km_extrap_decile <- data_calib_extrap %>%
+  group_by(decile) %>%
+  summarise(
+    pred_moy = mean(prob_pred),
+    # On utilise time_true ici pour voir si l'extrapolation tombe juste
+    fit_true = list(survfit(Surv(time_true, event = rep(1, n())) ~ 1, data = cur_data())),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    obs_true = sapply(fit_true, function(f) {
+      s <- summary(f, times = t_extrap, extend = TRUE)$surv
+      if(length(s) == 0) NA else s
+    })
+  )
+
+# --- 3. Plot de Calibration de l'Extrapolation ---
+ggplot(km_extrap_decile, aes(x = pred_moy, y = obs_true)) +
+  geom_point(color = "#E91E63", size = 4, alpha = 0.8) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey40") +
+  geom_smooth(method = "lm", color = "#E91E63", fill = "#E91E63", alpha = 0.1) +
+  labs(
+    title = "Calibration de l'Extrapolation (Trial à 5 ans)",
+    subtitle = "Prédit (via apprentissage RWE) vs Observé (Vérité terrain Trial)",
+    x = "Survie prédite (Modèle IPSW-RSF)",
+    y = "Survie observée réelle (Suivi long)"
+  ) +
+  xlim(0, 1) + ylim(0, 1) +
+  theme_minimal(base_size = 13)
+```
+
+
+```{r}
+# --- 1. C-index sur le Train (OOB) ---
+# Dans randomForestSRC, l'erreur est (1 - C-index)
+cindex_train_w <- 1 - rf_model_weighted$err.rate[rf_model_weighted$ntree]
+
+# --- 2. C-index sur le Test ---
+# On calcule le risque cumulé (Cumulative Hazard Function) pour le Test
+pred_test_w <- predict(rf_model_weighted, newdata = data_test)
+# Score de risque : moyenne du risque cumulé sur tous les horizons temporels
+risk_score_test_w <- rowMeans(pred_test_w$chf)
+
+cindex_obj_test_w <- concordance.index(
+  x          = risk_score_test_w,
+  surv.time  = data_test$time,
+  surv.event = data_test$event,
+  method     = "noether"
+)
+
+# --- 3. Affichage des résultats ---
+cat("==============================================\n")
+cat("   C-INDEX : MODÈLE PONDÉRÉ (IPSW-RSF)\n")
+cat("==============================================\n")
+cat("C-index Train (OOB) :", round(cindex_train_w, 3), "\n")
+cat("C-index Test        :", round(cindex_obj_test_w$c.index, 3), "\n")
+cat("IC 95% (Test)       : [", round(cindex_obj_test_w$lower, 3), 
+    ";", round(cindex_obj_test_w$upper, 3), "]\n")
+cat("==============================================\n")
+```
+
+
+
+```{r}
+# --- 1. Fonction utilitaire pour transformer un survfit en data.frame ---
+tidy_surv <- function(fit, label) {
+  data.frame(
+    time = fit$time,
+    surv = fit$surv,
+    type = label
+  )
+}
+
+# --- 2. Préparation des données ---
+# KM réelle (Suivi long)
+df_true <- tidy_surv(km_true_trial, "Vérité Terrain (Suivi long)")
+
+# KM observée (Tronquée à 2.5 ans)
+df_obs <- tidy_surv(km_obs_trial, "Observé Trial (Censuré 2.5ans)")
+
+# Extrapolation du modèle (RSF)
+df_extrap <- data.frame(
+  time = time_axis,
+  surv = surv_extrap_mean,
+  type = "Extrapolation (IPSW-RSF)"
+)
+
+# --- 3. Plot final sans erreur ---
+ggplot() +
+  # Vérité Terrain
+  geom_step(data = df_true, aes(x = time, y = surv, color = type), 
+            linewidth = 1, linetype = "dashed") +
+  # Observé Trial
+  geom_step(data = df_obs, aes(x = time, y = surv, color = type), 
+            linewidth = 1.2) +
+  # Extrapolation
+  geom_line(data = df_extrap, aes(x = time, y = surv, color = type), 
+            linewidth = 1.2) +
+  # Ligne verticale de fin de suivi
+  geom_vline(xintercept = 2.5, linetype = "dotted", color = "grey30") +
+  scale_color_manual(values = c(
+    "Vérité Terrain (Suivi long)" = "black",
+    "Observé Trial (Censuré 2.5ans)" = "#2196F3",
+    "Extrapolation (IPSW-RSF)" = "#F44336"
+  )) +
+  labs(title = "Validation de l'Extrapolation de Survie",
+       subtitle = "Comparaison entre les données tronquées et l'apprentissage par RWE",
+       x = "Temps (années)", y = "Probabilité de survie", color = "Source") +
+  ylim(0, 1) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom")
+```
+
