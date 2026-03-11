@@ -1,0 +1,377 @@
+---
+title: "amaris - Modélisation de Survie : Trial vs RWE"
+output: html_document
+date: "2026-03-11"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+```{r libraries}
+library(survival)
+library(randomForestSRC)
+library(dplyr)
+library(ggplot2)
+library(pec)        # Brier Score & C-index time-dependent
+library(survcomp)   # C-index de Harrell
+library(survminer)  # ggsurvplot
+```
+
+---
+
+## 1. Génération des données
+
+```{r generation}
+set.seed(2025)
+n_total <- 1300
+
+data_full <- data.frame(
+  age        = rnorm(n_total, mean = 65, sd = 10),
+  stade      = sample(c("I", "II", "III", "IV"), n_total, replace = TRUE,
+                      prob = c(0.2, 0.3, 0.3, 0.2)),
+  traitement = sample(c("Standard", "Innovant"), n_total, replace = TRUE),
+  biomarqueur = runif(n_total, 0, 1)
+)
+
+# Stade numérique pour le prédicteur linéaire
+stade_num <- as.numeric(factor(data_full$stade, levels = c("I", "II", "III", "IV")))
+
+# Temps de survie via Weibull
+linear_predictor <- 0.5 * stade_num + 0.1 * (data_full$age - 65)
+data_full$time_true <- rweibull(n_total, shape = 1.5,
+                                 scale = exp(-linear_predictor) * 100)
+
+# Encodage des facteurs
+data_full$stade      <- factor(data_full$stade, levels = c("I","II","III","IV"), ordered = TRUE)
+data_full$traitement <- as.factor(data_full$traitement)
+```
+
+---
+
+## 2. Vérification : Survie théorique par stade
+
+```{r km_theorique}
+km_full <- survfit(Surv(time_true) ~ stade, data = data_full)
+
+ggsurvplot(km_full,
+           data       = data_full,
+           palette    = c("#2196F3","#4CAF50","#FF9800","#F44336"),
+           title      = "Survie théorique par stade (Vérité Terrain)",
+           xlab       = "Temps (années)",
+           ylab       = "Probabilité de survie",
+           legend.labs = c("Stade I","Stade II","Stade III","Stade IV"),
+           risk.table = TRUE,
+           ggtheme    = theme_minimal())
+```
+
+---
+
+## 3. Création de la distorsion Trial / RWE
+
+```{r distorsion}
+beta_0     <-  3.0   # Intercept
+beta_age   <- -0.05  # Jeunes → plus souvent dans le Trial
+beta_stade <- -0.6   # Stades précoces → plus souvent dans le Trial
+
+z           <- beta_0 + beta_age * data_full$age + beta_stade * as.numeric(data_full$stade)
+prob_trial  <- 1 / (1 + exp(-z))
+
+set.seed(2025)
+U <- runif(n_total)
+data_full$is_trial <- as.numeric(U <= prob_trial)
+
+# Vérification du biais introduit
+data_full %>%
+  group_by(is_trial) %>%
+  summarise(
+    effectif       = n(),
+    age_moyen      = round(mean(age), 1),
+    prop_stade_IV  = round(mean(stade == "IV"), 3),
+    .groups = "drop"
+  )
+```
+
+---
+
+## 4. Création des cohortes (censure Trial à 2.5 ans)
+
+```{r cohortes}
+fin_suivi_trial <- 2.5
+
+data_final <- data_full %>%
+  mutate(
+    time  = ifelse(is_trial == 1,
+                   pmin(time_true, fin_suivi_trial),
+                   time_true),
+    event = ifelse(is_trial == 1,
+                   as.integer(time_true <= fin_suivi_trial),
+                   1L)
+  )
+
+# Taux de censure par cohorte
+cat("=== Table Cohorte x Événement ===\n")
+print(table(Cohorte = ifelse(data_final$is_trial == 1, "Trial", "RWE"),
+            Deces   = data_final$event))
+
+cat("\n=== Taux de censure ===\n")
+data_final %>%
+  group_by(is_trial) %>%
+  summarise(
+    n           = n(),
+    pct_censure = round(mean(event == 0) * 100, 1),
+    .groups = "drop"
+  ) %>%
+  mutate(cohorte = ifelse(is_trial == 1, "Trial", "RWE")) %>%
+  select(cohorte, n, pct_censure)
+```
+
+---
+
+## 5. Split Train / Test
+
+```{r split}
+set.seed(2025)
+
+idx_trial_test <- sample(which(data_final$is_trial == 1),
+                          size = round(0.3 * sum(data_final$is_trial == 1)))
+idx_rwe_test   <- sample(which(data_final$is_trial == 0),
+                          size = round(0.3 * sum(data_final$is_trial == 0)))
+
+data_train <- data_final[-c(idx_trial_test, idx_rwe_test), ]
+data_test  <- data_final[ c(idx_trial_test, idx_rwe_test), ]
+
+message("Train : ", nrow(data_train), " obs  (Trial: ", sum(data_train$is_trial),
+        " | RWE: ", sum(data_train$is_trial == 0), ")")
+message("Test  : ", nrow(data_test),  " obs  (Trial: ", sum(data_test$is_trial),
+        " | RWE: ", sum(data_test$is_trial == 0), ")")
+```
+
+---
+
+## 6. Entraînement du Random Survival Forest
+
+```{r rsf_train}
+rf_model <- rfsrc(Surv(time, event) ~ age + stade + traitement + biomarqueur + is_trial,
+                  data       = data_train,
+                  ntree      = 500,
+                  importance = TRUE,
+                  seed       = 2025)
+
+print(rf_model)
+```
+
+---
+
+## 7. Importance des variables
+
+```{r importance}
+imp_df <- data.frame(
+  Variable   = names(rf_model$importance),
+  Importance = rf_model$importance
+) %>% arrange(desc(Importance))
+
+ggplot(imp_df, aes(x = reorder(Variable, Importance), y = Importance)) +
+  geom_col(fill = "#2196F3", alpha = 0.85) +
+  coord_flip() +
+  labs(title = "Importance des variables (VIMP)",
+       x = NULL, y = "VIMP") +
+  theme_minimal(base_size = 13)
+```
+
+---
+
+## 8. Prédiction sur le Test
+
+```{r prediction}
+pred_test <- predict(rf_model, newdata = data_test)
+
+# Courbes de survie prédites — sous-groupe Trial du Test
+data_test_trial <- data_test[data_test$is_trial == 1, ]
+pred_trial      <- predict(rf_model, newdata = data_test_trial)
+
+# Courbe médiane (médiane des survies individuelles)
+surv_median <- apply(pred_trial$survival, 2, median)
+
+plot(pred_trial$time.interest, surv_median,
+     type = "l", lwd = 2, col = "#F44336",
+     ylim = c(0, 1),
+     main = "Survie prédite médiane — Patients Trial (Test)\n(extrapolation au-delà de 2.5 ans)",
+     xlab = "Temps", ylab = "Probabilité de survie")
+abline(v = fin_suivi_trial, lty = 2, col = "grey50")
+text(fin_suivi_trial + 0.1, 0.95, "Fin suivi Trial", col = "grey40", cex = 0.85, adj = 0)
+```
+
+---
+
+## 9. Évaluation du modèle
+
+### 9.1 C-index de Harrell (sur le jeu de Test complet)
+
+```{r cindex}
+# Récupérer le risque cumulatif prédit à l'horizon médian
+# On utilise l'erreur OOB du RSF comme proxy du C-index
+cat("=== C-index OOB (Out-Of-Bag, sur le Train) ===\n")
+cat("C-index OOB :", round(1 - rf_model$err.rate[rf_model$ntree], 3), "\n\n")
+
+# C-index sur le Test via survcomp
+# On prend le cumul du CHF prédit comme score de risque
+chf_test    <- pred_test$chf                        # matrice [n_test x n_temps]
+risk_score  <- rowMeans(chf_test)                   # risque moyen intégré
+
+cindex_test <- concordance.index(
+  x       = risk_score,
+  surv.time  = data_test$time,
+  surv.event = data_test$event,
+  method  = "noether"
+)
+
+cat("=== C-index sur le Test ===\n")
+cat("C-index   :", round(cindex_test$c.index, 3), "\n")
+cat("IC 95%    : [", round(cindex_test$lower, 3), ";", round(cindex_test$upper, 3), "]\n")
+cat("p-value   :", format(cindex_test$p.value, digits = 3), "\n")
+```
+
+### 9.2 Brier Score (calibration + discrimination)
+
+```{r brier}
+# Horizons temporels d'intérêt
+horizons <- c(1, 2, 2.5, 5, 10)
+
+# Fonction pour calculer le Brier Score à un horizon t
+brier_at_t <- function(t, pred_obj, data_ref) {
+  # Trouver l'indice de temps le plus proche
+  idx_t <- which.min(abs(pred_obj$time.interest - t))
+  
+  # Probabilité de survie prédite à t pour chaque patient
+  surv_pred_t <- pred_obj$survival[, idx_t]
+  
+  # KM sur les données de référence pour la censure (IPCW)
+  km_cens <- survfit(Surv(time, 1 - event) ~ 1, data = data_ref)
+  
+  # Poids IPCW
+  G_t <- summary(km_cens, times = t, extend = TRUE)$surv
+  if (length(G_t) == 0 || G_t == 0) G_t <- 1e-6
+  
+  G_i <- sapply(data_ref$time, function(ti) {
+    g <- summary(km_cens, times = min(ti, t), extend = TRUE)$surv
+    if (length(g) == 0 || g == 0) 1e-6 else g
+  })
+  
+  n   <- nrow(data_ref)
+  Y_t <- as.integer(data_ref$time <= t & data_ref$event == 1)
+  
+  w1 <- (data_ref$time <= t & data_ref$event == 1) / G_i
+  w2 <- (data_ref$time > t) / G_t
+  
+  bs <- mean(w1 * (0 - surv_pred_t)^2 + w2 * (1 - surv_pred_t)^2)
+  return(bs)
+}
+
+bs_results <- sapply(horizons, function(t) {
+  tryCatch(brier_at_t(t, pred_test, data_test), error = function(e) NA)
+})
+
+bs_df <- data.frame(Horizon = horizons, Brier_Score = round(bs_results, 4))
+print(bs_df)
+
+ggplot(bs_df, aes(x = Horizon, y = Brier_Score)) +
+  geom_line(color = "#2196F3", linewidth = 1.2) +
+  geom_point(color = "#F44336", size = 3) +
+  geom_hline(yintercept = 0.25, linetype = "dashed", color = "grey50") +
+  annotate("text", x = max(horizons) - 0.5, y = 0.26,
+           label = "Référence aléatoire (0.25)", color = "grey40", size = 3.5) +
+  labs(title = "Brier Score par horizon temporel",
+       subtitle = "Plus bas = meilleure calibration | référence : modèle nul = 0.25",
+       x = "Horizon (années)", y = "Brier Score") +
+  theme_minimal(base_size = 13)
+```
+
+### 9.3 Calibration : Survie observée vs prédite (par décile de risque)
+
+```{r calibration}
+# Horizon de calibration : 2.5 ans (fin du suivi Trial)
+t_calib <- 2.5
+idx_t   <- which.min(abs(pred_test$time.interest - t_calib))
+
+surv_pred_calib <- pred_test$survival[, idx_t]
+
+# Découper en déciles
+data_calib <- data_test %>%
+  mutate(surv_pred = surv_pred_calib,
+         decile    = ntile(surv_pred, 10))
+
+# KM observée par décile
+km_decile <- data_calib %>%
+  group_by(decile) %>%
+  summarise(
+    surv_pred_moy = mean(surv_pred),
+    km_fit        = list(survfit(Surv(time, event) ~ 1,
+                                  data = cur_data())),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    surv_obs = sapply(km_fit, function(km) {
+      s <- summary(km, times = t_calib, extend = TRUE)$surv
+      if (length(s) == 0) NA else s
+    })
+  )
+
+ggplot(km_decile, aes(x = surv_pred_moy, y = surv_obs)) +
+  geom_point(color = "#2196F3", size = 3) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "grey50") +
+  geom_smooth(method = "lm", se = TRUE, color = "#F44336", alpha = 0.15) +
+  labs(title = paste0("Calibration à t = ", t_calib, " ans"),
+       subtitle = "Par décile de risque prédit — Ligne idéale : diagonale",
+       x = "Survie prédite moyenne", y = "Survie observée (KM)") +
+  xlim(0, 1) + ylim(0, 1) +
+  theme_minimal(base_size = 13)
+```
+
+### 9.4 Comparaison Trial vs RWE : extrapolation au-delà de 2.5 ans
+
+```{r extrapolation}
+# Survie prédite médiane pour Trial vs RWE dans le Test
+data_test_rwe <- data_test[data_test$is_trial == 0, ]
+pred_rwe      <- predict(rf_model, newdata = data_test_rwe)
+
+surv_trial_med <- apply(pred_trial$survival, 2, median)
+surv_rwe_med   <- apply(pred_rwe$survival,   2, median)
+
+t_common <- pred_trial$time.interest
+
+df_extrap <- data.frame(
+  temps  = c(t_common, t_common),
+  survie = c(surv_trial_med, surv_rwe_med),
+  groupe = rep(c("Trial (Test)", "RWE (Test)"), each = length(t_common))
+)
+
+ggplot(df_extrap, aes(x = temps, y = survie, color = groupe)) +
+  geom_line(linewidth = 1.2) +
+  geom_vline(xintercept = fin_suivi_trial, linetype = "dashed", color = "grey50") +
+  annotate("text", x = fin_suivi_trial + 0.2, y = 0.95,
+           label = "Fin suivi Trial", color = "grey40", size = 3.5, hjust = 0) +
+  scale_color_manual(values = c("Trial (Test)" = "#F44336", "RWE (Test)" = "#2196F3")) +
+  labs(title = "Extrapolation de la survie : Trial vs RWE",
+       subtitle = "Survie médiane prédite par le RSF — au-delà de 2.5 ans pour le Trial",
+       x = "Temps (années)", y = "Probabilité de survie", color = NULL) +
+  ylim(0, 1) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom")
+```
+
+---
+
+## 10. Récapitulatif des métriques
+
+```{r recap}
+cat("========================================\n")
+cat("      RÉCAPITULATIF DES MÉTRIQUES\n")
+cat("========================================\n")
+cat("C-index OOB (Train) :", round(1 - rf_model$err.rate[rf_model$ntree], 3), "\n")
+cat("C-index Test        :", round(cindex_test$c.index, 3),
+    " [", round(cindex_test$lower, 3), ";", round(cindex_test$upper, 3), "]\n\n")
+cat("Brier Score par horizon :\n")
+print(bs_df)
+cat("========================================\n")
+```
